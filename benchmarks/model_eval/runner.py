@@ -232,6 +232,24 @@ def _aggregate_accuracy(task: str, mode: str, scores: list[dict]) -> tuple[float
     return 0.0, {}
 
 
+def _pair_summary(
+    task: str, fingerprint: str, expected: int, accuracy: float,
+    scores: list[dict], timings: list[TimingSample],
+) -> dict:
+    pairing = {"sha256": fingerprint, "expected": expected, "score": accuracy}
+    # Failed scoring can shift the score/timing alignment. Only pair complete runs.
+    if len(scores) == len(timings) == expected:
+        pairing["samples"] = [
+            {
+                "row": index,
+                "score": score["f1"] if task == "entity_extraction" else int(score["correct"]),
+                "e2e_ms": timing.e2e_ms,
+            }
+            for index, (score, timing) in enumerate(zip(scores, timings, strict=True), 1)
+        ]
+    return pairing
+
+
 def run(
     model_tag: str,
     task: str,
@@ -398,7 +416,7 @@ def run(
                 accuracy=0.0, extras={}, timing=aggregate_timings([]),
                 vram_resident_mb=None, vram_peak_mb=None, host=host,
                 run_date=run_date, n_samples=0, language=language,
-                error=f"Warmup failed: {e}",
+                error="Warmup failed" if pair_record else f"Warmup failed: {e}",
             )
 
     poller = VRAMPoller()
@@ -436,10 +454,13 @@ def run(
 
     accuracy, extras = _aggregate_accuracy(task, mode, scores)
     if pair_record:
-        extras["pairing"] = {"sha256": digest.hexdigest(), "expected": len(samples), "score": accuracy}
+        extras["pairing"] = _pair_summary(
+            task, digest.hexdigest(), len(samples), accuracy, scores, timings
+        )
     if errors:
+        # Backend and scoring errors can contain excerpts of the request.
         extras["error_count"] = len(errors)
-        extras["error_sample"] = errors[0]
+        extras["error_sample"] = None if pair_record else errors[0]
 
     return Result(
         model_tag=model_tag,
@@ -488,7 +509,7 @@ def main():
                              "KV cache that a 4k-default model doesn't, and accuracy/latency/VRAM stop "
                              "being comparable. Pass a larger value if a task prompt exceeds 4k tokens.")
     parser.add_argument("--pair-record", action="store_true",
-                        help="Record input fingerprint for local, embedding-free comparison")
+                        help="Record input fingerprint and per-row scores and timings for local comparison")
     args = parser.parse_args()
 
     if args.task != "room_classification" and args.mode in ("closed", "open"):

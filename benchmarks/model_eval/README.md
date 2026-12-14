@@ -104,10 +104,30 @@ are `calibration/default`, `room_classification/closed` (accuracy) and
 
 The offline comparison checks host, task, mode, language, complete error-free coverage
 and a SHA-256 fingerprint of ordered inputs, labels, rendered prompts, context length,
-warmup and thinking-token handling. It reports candidate minus baseline for the score
-and median client request time in milliseconds. `pareto_improvement` means the score
-held or improved and latency held or fell, with at least one strict improvement.
-Repeat with reversed run order to gauge timing noise before interpreting a single pair.
+warmup and thinking-token handling. Deltas are candidate minus baseline for the
+score, median (p50) and p95 client request time in milliseconds. The existing
+`pareto_improvement` flag uses only the score and p50. It requires at least one
+improvement with no loss on the other metric.
+
+#### Review individual regressions and slow requests
+
+An unchanged mean can hide a newly missed classification. A lower median can
+coincide with slower requests at p95. Check `sample_changes` alongside the flag.
+
+- `improved` and `regressed` list the row and both scores. Classification scores
+  are 0 or 1. Entity extraction retains each row's F1. `unchanged_count` counts ties.
+- `slower_count` counts all rows that took longer. `candidate_tail` shows up to five
+  slowest candidate requests at or above its p95, with baseline time and delta.
+  Equal times retain input order.
+- `row` starts at 1 and counts nonblank records in the selected dataset. Use that
+  position to inspect the example locally. Each entry in `extras.pairing.samples`
+  contains only the row number, score and elapsed milliseconds. Keep the full
+  records local as they also include host details and model tags.
+
+The comparator checks ordered row coverage and recomputes the mean, p50 and p95.
+If either paired record predates row metrics, `sample_changes` is `null`. Rerun
+both tags to obtain the missing detail. Repeat with reversed run order to gauge
+timing noise before interpreting a single pair.
 
 ### 4. Run the matrix
 
