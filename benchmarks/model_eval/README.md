@@ -71,6 +71,44 @@ uv run python -m benchmarks.model_eval.runner \
 
 You should see ~20 inferences and JSON output with `accuracy: 0.95` (or close). If accuracy is much lower, check that `ollama list` shows the model loaded and that `nomic-embed-text` is pulled (needed for any open-set or memory task even though calibration doesn't use it).
 
+### Optional paired run for DeepSeek V4.1 Flash 1214
+
+If you already serve [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+and a previous checkpoint locally through Ollama, set `BASELINE_TAG` and `FLASH_1214_TAG`
+to their distinct installed tags. Check the checkpoint digests and record them with the
+quantization, runtime version and Git revision. A tag alone cannot verify the weights.
+This experiment assumes a compatible local deployment with sufficient memory. It adds
+no candidate to the small-model matrix and downloads no model.
+
+Run both tags on the same idle host with the same checkout and inference settings.
+
+```bash
+set -eu
+: "${BASELINE_TAG:?Set a verified local baseline tag}"
+: "${FLASH_1214_TAG:?Set a verified local 1214 tag}"
+out=$(mktemp -d)
+run_calibration() {
+  uv run python -m benchmarks.model_eval.runner --pair-record --model "$1" \
+    --task calibration --mode default --language zh --warmup 1 --num-ctx 4096 \
+    --dataset-dir benchmarks/model_eval/datasets
+}
+run_calibration "$BASELINE_TAG" > "$out/baseline.json"
+run_calibration "$FLASH_1214_TAG" > "$out/1214.json"
+uv run python -m benchmarks.model_eval.compare "$out/baseline.json" "$out/1214.json"
+```
+
+The paired runner requires Ollama at `http://localhost:11434` and rejects known cloud
+tag suffixes. Verify your server runs both models locally. Supported task/mode pairs
+are `calibration/default`, `room_classification/closed` (accuracy) and
+`entity_extraction/default` (mean F1). These tasks need no embedding model.
+
+The offline comparison checks host, task, mode, language, complete error-free coverage
+and a SHA-256 fingerprint of ordered inputs, labels, rendered prompts, context length,
+warmup and thinking-token handling. It reports candidate minus baseline for the score
+and median client request time in milliseconds. `pareto_improvement` means the score
+held or improved and latency held or fell, with at least one strict improvement.
+Repeat with reversed run order to gauge timing noise before interpreting a single pair.
+
 ### 4. Run the matrix
 
 **Tier 1 only (~30-40 min on RTX 3090)**:

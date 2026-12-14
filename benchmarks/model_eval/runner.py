@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -245,6 +246,7 @@ def run(
     embed_model: str = _EMBED_MODEL,
     language: str = "en",
     num_ctx: Optional[int] = None,
+    pair_record: bool = False,
 ) -> Result:
     """Run one (model, task, mode) triple. Returns a Result.
 
@@ -252,6 +254,18 @@ def run(
     Labels and room_lists are always loaded from the English files — non-English inputs
     are scored against the same English ground truth (cross-lingual mapping test).
     """
+    if pair_record:
+        if llm_provider != "ollama" or endpoint != "http://localhost:11434":
+            raise ValueError("paired runs require the default local Ollama endpoint")
+        if not model_tag or any(c.isspace() for c in model_tag) or model_tag.lower().endswith((":cloud", "-cloud")):
+            raise ValueError("paired runs require a local model tag")
+        if (task, mode) not in {
+            ("calibration", "default"), ("room_classification", "closed"),
+            ("entity_extraction", "default"),
+        }:
+            raise ValueError("paired runs require a task without an embedding model")
+        if num_ctx is None or num_ctx <= 0 or warmup < 0 or (n_samples is not None and n_samples <= 0):
+            raise ValueError("paired runs require positive context and sample limits and nonnegative warmup")
     host = gather_host_info()
     run_date = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
 
@@ -327,11 +341,24 @@ def run(
                 error=f"Room-list count mismatch: {len(room_lists)} vs {len(samples)}",
             )
         for s, rl in zip(samples, room_lists):
+            if pair_record and s.get("id") != rl.get("id"):
+                raise ValueError("room list IDs do not match the dataset")
             s["__rooms__"] = rl["rooms"]
 
     if n_samples is not None:
         samples = samples[:n_samples]
         labels = labels[:n_samples]
+
+    if pair_record:
+        ids = [row.get("id") for row in samples]
+        if (
+            not ids
+            or any(not isinstance(i, str) or not i.strip() for i in ids)
+            or len(set(ids)) != len(ids)
+            or ids != [row.get("id") for row in labels]
+        ):
+            raise ValueError("paired runs require unique sample IDs matching the labels")
+        digest = hashlib.sha256(json.dumps([num_ctx, warmup, strip_thinking]).encode())
 
     if (task, mode) in _EMBED_TASKS:
         try:
@@ -383,6 +410,9 @@ def run(
 
     for sample, label in zip(samples, labels):
         sys_p, user_p, json_mode = _build_prompt(task, mode, sample, label)
+        if pair_record:
+            row = [sample, label, sys_p, user_p, json_mode]
+            digest.update(json.dumps(row, sort_keys=True, allow_nan=False).encode())
         response, timing, err = _classify_with_timing(provider, sys_p, user_p, json_mode)
         if err is not None:
             errors.append(err)
@@ -405,6 +435,8 @@ def run(
         resident_vram = None
 
     accuracy, extras = _aggregate_accuracy(task, mode, scores)
+    if pair_record:
+        extras["pairing"] = {"sha256": digest.hexdigest(), "expected": len(samples), "score": accuracy}
     if errors:
         extras["error_count"] = len(errors)
         extras["error_sample"] = errors[0]
@@ -455,6 +487,8 @@ def main():
                              "of its Modelfile default — without this, a 32k-default model pre-allocates "
                              "KV cache that a 4k-default model doesn't, and accuracy/latency/VRAM stop "
                              "being comparable. Pass a larger value if a task prompt exceeds 4k tokens.")
+    parser.add_argument("--pair-record", action="store_true",
+                        help="Record input fingerprint for local, embedding-free comparison")
     args = parser.parse_args()
 
     if args.task != "room_classification" and args.mode in ("closed", "open"):
@@ -466,24 +500,28 @@ def main():
     if args.embed_endpoint is None:
         args.embed_endpoint = args.endpoint if args.llm_provider == "ollama" else "http://localhost:11434"
 
-    result = run(
-        model_tag=args.model,
-        task=args.task,
-        mode=args.mode,
-        dataset_dir=args.dataset_dir,
-        endpoint=args.endpoint,
-        warmup=args.warmup,
-        n_samples=args.n,
-        strip_thinking=not args.no_strip_thinking,
-        llm_provider=args.llm_provider,
-        embed_endpoint=args.embed_endpoint,
-        language=args.language,
-        embed_model=args.embed_model,
-        num_ctx=args.num_ctx,
-    )
+    try:
+        result = run(
+            model_tag=args.model,
+            task=args.task,
+            mode=args.mode,
+            dataset_dir=args.dataset_dir,
+            endpoint=args.endpoint,
+            warmup=args.warmup,
+            n_samples=args.n,
+            strip_thinking=not args.no_strip_thinking,
+            llm_provider=args.llm_provider,
+            embed_endpoint=args.embed_endpoint,
+            language=args.language,
+            embed_model=args.embed_model,
+            num_ctx=args.num_ctx,
+            pair_record=args.pair_record,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     print(json.dumps(_result_to_dict(result), indent=2))
-    if result.error:
+    if result.error or (args.pair_record and result.extras.get("error_count")):
         sys.exit(1)
 
 
